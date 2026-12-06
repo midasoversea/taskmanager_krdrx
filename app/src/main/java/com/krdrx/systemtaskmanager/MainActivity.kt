@@ -5,6 +5,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -28,6 +29,9 @@ class MainActivity : ComponentActivity() {
                 val saved = prefs.getString("accent_preset", AccentPreset.TURQUOISE.name) ?: AccentPreset.TURQUOISE.name
                 mutableStateOf(AccentPreset.valueOf(saved))
             }
+            var refreshIntervalMs by remember {
+                mutableLongStateOf(prefs.getLong("refresh_interval_ms", 1000L))
+            }
 
             SystemTaskManagerTheme(themeMode = themeMode, accentPreset = accentPreset) {
                 TaskManagerShell(
@@ -40,6 +44,11 @@ class MainActivity : ComponentActivity() {
                     onAccentPresetChange = { next ->
                         accentPreset = next
                         prefs.edit().putString("accent_preset", next.name).apply()
+                    },
+                    refreshIntervalMs = refreshIntervalMs,
+                    onRefreshIntervalChange = { nextMs ->
+                        refreshIntervalMs = nextMs
+                        prefs.edit().putLong("refresh_interval_ms", nextMs).apply()
                     }
                 )
             }

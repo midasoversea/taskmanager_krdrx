@@ -1,6 +1,5 @@
 package com.krdrx.systemtaskmanager.ui.navigation
 
-import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +41,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -54,20 +54,32 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.krdrx.systemtaskmanager.core.AccentPreset
 import com.krdrx.systemtaskmanager.core.PrivilegeMode
 import com.krdrx.systemtaskmanager.core.ThemeMode
+import com.krdrx.systemtaskmanager.monitoring.FormatUtils
+import com.krdrx.systemtaskmanager.monitoring.StaticDeviceInfo
+import com.krdrx.systemtaskmanager.monitoring.SystemHardwareMonitor
+import com.krdrx.systemtaskmanager.monitoring.SystemSnapshot
 import com.krdrx.systemtaskmanager.ui.components.Windows11LineChart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
 enum class MainTab(val title: String, val icon: ImageVector) {
     RESOURCES("Resources", Icons.Outlined.Speed),
@@ -86,13 +98,20 @@ enum class ResourceSubTab(val shortLabel: String, val fullTitle: String, val ico
 }
 
 enum class SecondaryMenu(val title: String, val subtitle: String, val requiredPrivilege: PrivilegeMode, val icon: ImageVector) {
+    SYSTEM_INFO("System Information", "Spesifikasi lengkap SoC, Kernel, RAM, & Layar", PrivilegeMode.STANDARD, Icons.Outlined.Info),
     APP_HISTORY("App History", "Riwayat CPU, jaringan, & konsumsi baterai aplikasi", PrivilegeMode.STANDARD, Icons.Outlined.History),
     STARTUP_APPS("Startup Apps", "Aplikasi dengan receiver BOOT_COMPLETED", PrivilegeMode.SHIZUKU, Icons.Outlined.PowerSettingsNew),
     USERS("Users", "Profil pengguna Android & daftar paket per UID", PrivilegeMode.STANDARD, Icons.Outlined.PeopleOutline),
     SERVICES("Services", "Layanan Android & status foreground service", PrivilegeMode.SHIZUKU, Icons.Outlined.Build),
     RESOURCE_MONITOR("Resource Monitor", "Pemantauan mendalam per proses & aktivitas I/O", PrivilegeMode.ROOT, Icons.Outlined.ListAlt),
-    SYSTEM_INFO("System Information", "Spesifikasi lengkap SoC, Kernel, RAM, & Layar", PrivilegeMode.STANDARD, Icons.Outlined.Info),
     PROCESS_INSPECTOR("Process Inspector", "Inspeksi PID, UID, state, memori, & komponen", PrivilegeMode.SHIZUKU, Icons.Outlined.Apps)
+}
+
+enum class RefreshIntervalOption(val label: String, val millis: Long) {
+    FAST("500 ms", 500L),
+    NORMAL("1 detik", 1000L),
+    RELAXED("2 detik", 2000L),
+    BATTERY_SAVER("5 detik", 5000L)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -101,8 +120,39 @@ fun TaskManagerShell(
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
     accentPreset: AccentPreset,
-    onAccentPresetChange: (AccentPreset) -> Unit
+    onAccentPresetChange: (AccentPreset) -> Unit,
+    refreshIntervalMs: Long,
+    onRefreshIntervalChange: (Long) -> Unit
 ) {
+    val context = LocalContext.current
+    val monitor = remember(context) { SystemHardwareMonitor(context.applicationContext) }
+    val staticInfo = remember(monitor) { monitor.getStaticDeviceInfo() }
+
+    var snapshot by remember { mutableStateOf<SystemSnapshot?>(null) }
+
+    val cpuHistory = remember { mutableStateListOf<Float>() }
+    val ramHistory = remember { mutableStateListOf<Float>() }
+    val netHistory = remember { mutableStateListOf<Float>() }
+    val batHistory = remember { mutableStateListOf<Float>() }
+    val diskHistory = remember { mutableStateListOf<Float>() }
+    val gpuHistory = remember { mutableStateListOf<Float>() }
+
+    LaunchedEffect(refreshIntervalMs) {
+        while (true) {
+            val next = withContext(Dispatchers.IO) { monitor.collectSnapshot() }
+            snapshot = next
+
+            next.cpu.totalUsagePercent?.let { appendPoint(cpuHistory, it) }
+            appendPoint(ramHistory, next.ram.usagePercent)
+            appendPoint(netHistory, next.network.graphLoadPercent)
+            appendPoint(batHistory, next.battery.percent.toFloat())
+            next.storage.volumes.firstOrNull()?.let { appendPoint(diskHistory, it.usagePercent) }
+            next.gpu.utilizationPercent?.let { appendPoint(gpuHistory, it) }
+
+            delay(refreshIntervalMs)
+        }
+    }
+
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.RESOURCES) }
     var selectedResource by rememberSaveable { mutableStateOf(ResourceSubTab.CPU) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -132,7 +182,7 @@ fun TaskManagerShell(
                             showSettings = false
                             activeSecondaryMenu = SecondaryMenu.SYSTEM_INFO
                         }) {
-                            Icon(Icons.Outlined.NotificationsNone, contentDescription = "System Status")
+                            Icon(Icons.Outlined.NotificationsNone, contentDescription = "System Information")
                         }
                         IconButton(onClick = {
                             showSettings = !showSettings
@@ -183,9 +233,32 @@ fun TaskManagerShell(
                 .background(MaterialTheme.colorScheme.background)
         ) {
             when {
-                showSettings -> SettingsPlaceholderScreen(themeMode, onThemeModeChange, accentPreset, onAccentPresetChange)
+                showSettings -> SettingsScreen(
+                    themeMode = themeMode,
+                    onThemeModeChange = onThemeModeChange,
+                    accentPreset = accentPreset,
+                    onAccentPresetChange = onAccentPresetChange,
+                    refreshIntervalMs = refreshIntervalMs,
+                    onRefreshIntervalChange = onRefreshIntervalChange,
+                    staticInfo = staticInfo
+                )
+                activeSecondaryMenu == SecondaryMenu.SYSTEM_INFO -> SystemInformationScreen(
+                    staticInfo = staticInfo,
+                    snapshot = snapshot,
+                    onBack = { activeSecondaryMenu = null }
+                )
                 activeSecondaryMenu != null -> SecondaryMenuPlaceholderScreen(activeSecondaryMenu!!) { activeSecondaryMenu = null }
-                selectedTab == MainTab.RESOURCES -> ResourcesSplitLayout(selectedResource) { selectedResource = it }
+                selectedTab == MainTab.RESOURCES -> ResourcesSplitLayout(
+                    selectedResource = selectedResource,
+                    onSelectResource = { selectedResource = it },
+                    snapshot = snapshot,
+                    cpuHistory = cpuHistory,
+                    ramHistory = ramHistory,
+                    netHistory = netHistory,
+                    batHistory = batHistory,
+                    diskHistory = diskHistory,
+                    gpuHistory = gpuHistory
+                )
                 selectedTab == MainTab.PROCESSES -> ModulePlaceholderScreen(
                     "Processes",
                     PrivilegeMode.SHIZUKU,
@@ -200,6 +273,13 @@ fun TaskManagerShell(
             }
         }
     }
+}
+
+private fun appendPoint(list: MutableList<Float>, value: Float, maxPoints: Int = 60) {
+    if (list.size >= maxPoints) {
+        list.removeAt(0)
+    }
+    list.add(value)
 }
 
 @Composable
@@ -218,7 +298,14 @@ private fun PrivilegeBadge(mode: PrivilegeMode) {
 @Composable
 private fun ResourcesSplitLayout(
     selectedResource: ResourceSubTab,
-    onSelectResource: (ResourceSubTab) -> Unit
+    onSelectResource: (ResourceSubTab) -> Unit,
+    snapshot: SystemSnapshot?,
+    cpuHistory: List<Float>,
+    ramHistory: List<Float>,
+    netHistory: List<Float>,
+    batHistory: List<Float>,
+    diskHistory: List<Float>,
+    gpuHistory: List<Float>
 ) {
     Row(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -276,30 +363,173 @@ private fun ResourcesSplitLayout(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Windows11LineChart(points = emptyList())
-            Text(
-                text = "${selectedResource.shortLabel} - N/A",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
             when (selectedResource) {
                 ResourceSubTab.CPU -> {
-                    Text("Processor Information", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    InfoPairRow("Hardware", Build.HARDWARE ?: "N/A", "Board", Build.BOARD ?: "N/A")
-                    InfoPairRow("Architecture", System.getProperty("os.arch") ?: "N/A", "ABI", Build.SUPPORTED_ABIS.firstOrNull() ?: "N/A")
-                    InfoPairRow("Cores", Runtime.getRuntime().availableProcessors().toString(), "Governor", "N/A (Phase 2)")
-                    InfoPairRow("Temperature", "N/A", "Frequency", "N/A (Phase 2)")
-                }
-                else -> {
-                    Text(selectedResource.fullTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "Pembacaan sensor dan metrik aktual ${selectedResource.fullTitle} akan diaktifkan pada Phase 2: System Monitor.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    val cpu = snapshot?.cpu
+                    Windows11LineChart(
+                        points = cpuHistory,
+                        emptyMessage = if (cpu?.procStatReadable == false)
+                            "N/A (/proc/stat dibatasi SELinux Android 11)"
+                        else
+                            "Mengumpulkan sampel CPU..."
                     )
+                    val headline = cpu?.totalUsagePercent?.let {
+                        String.format(Locale.US, "CPU - %.1f%%", it)
+                    } ?: "CPU - N/A"
+                    Text(headline, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text("Processor Information", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    InfoPairRow("SoC / Hardware", cpu?.hardwareName ?: "N/A", "Architecture", cpu?.architecture ?: "N/A")
+                    InfoPairRow("ABI", cpu?.abi ?: "N/A", "Cores", cpu?.coreCount?.toString() ?: "N/A")
+                    InfoPairRow(
+                        "Governor",
+                        cpu?.coreClocks?.firstOrNull()?.governor ?: "N/A",
+                        "Temperature",
+                        cpu?.temperatureCelsius?.let { String.format(Locale.US, "%.1f °C", it) } ?: "N/A"
+                    )
+
+                    if (!cpu?.coreClocks.isNullOrEmpty()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Text("Per-Core Clocks & Utilization", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        cpu!!.coreClocks.forEach { core ->
+                            val corePct = cpu.perCoreUsagePercent.getOrNull(core.coreIndex)
+                            val freqText = if (core.curMhz != null && core.maxMhz != null) {
+                                "${core.curMhz} / ${core.maxMhz} MHz"
+                            } else if (core.curMhz != null) {
+                                "${core.curMhz} MHz"
+                            } else {
+                                "N/A"
+                            }
+                            val pctText = corePct?.let { String.format(Locale.US, "%.0f%%", it) } ?: "N/A"
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(modifier = Modifier.fillMaxWidth()) {
+                                    Text("Core ${core.coreIndex}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    Text("$freqText  •  $pctText", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                }
+                                val progress = when {
+                                    corePct != null -> (corePct / 100f).coerceIn(0f, 1f)
+                                    core.curMhz != null && core.maxMhz != null && core.maxMhz > 0 ->
+                                        (core.curMhz.toFloat() / core.maxMhz.toFloat()).coerceIn(0f, 1f)
+                                    else -> 0f
+                                }
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                                )
+                            }
+                        }
+                    }
+                }
+
+                ResourceSubTab.RAM -> {
+                    val ram = snapshot?.ram
+                    Windows11LineChart(points = ramHistory, emptyMessage = "Membaca memori...")
+                    val pctText = ram?.let { String.format(Locale.US, "RAM - %.1f%%", it.usagePercent) } ?: "RAM - N/A"
+                    Text(pctText, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text("Memory Details", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    InfoPairRow(
+                        "Total RAM",
+                        ram?.let { FormatUtils.formatBytes(it.totalBytes) } ?: "N/A",
+                        "Used RAM",
+                        ram?.let { FormatUtils.formatBytes(it.usedBytes) } ?: "N/A"
+                    )
+                    InfoPairRow(
+                        "Available RAM",
+                        ram?.let { FormatUtils.formatBytes(it.availableBytes) } ?: "N/A",
+                        "Low Memory State",
+                        ram?.let { if (it.lowMemory) "Yes" else "No" } ?: "N/A"
+                    )
+                    InfoPairRow(
+                        "Cached",
+                        ram?.cachedBytes?.let { FormatUtils.formatBytes(it) } ?: "N/A",
+                        "Buffers",
+                        ram?.buffersBytes?.let { FormatUtils.formatBytes(it) } ?: "N/A"
+                    )
+                }
+
+                ResourceSubTab.GPU -> {
+                    val gpu = snapshot?.gpu
+                    Windows11LineChart(
+                        points = gpuHistory,
+                        emptyMessage = "N/A (Load GPU tidak diekspos API Android 11)"
+                    )
+                    val gpuHeadline = gpu?.utilizationPercent?.let {
+                        String.format(Locale.US, "GPU - %.1f%%", it)
+                    } ?: "GPU - N/A"
+                    Text(gpuHeadline, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text("Graphics Processor", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    InfoPairRow("GPU Model", gpu?.model ?: "N/A", "Vendor", gpu?.vendor ?: "N/A")
+                    InfoPairRow(
+                        "Frequency",
+                        gpu?.frequencyMhz?.let { "$it MHz" } ?: "N/A",
+                        "Temperature",
+                        gpu?.temperatureCelsius?.let { String.format(Locale.US, "%.1f °C", it) } ?: "N/A"
+                    )
+                }
+
+                ResourceSubTab.NET -> {
+                    val net = snapshot?.network
+                    Windows11LineChart(points = netHistory, emptyMessage = "Memantau trafik jaringan...")
+                    val downStr = net?.let { FormatUtils.formatSpeed(it.downloadBytesPerSec) } ?: "N/A"
+                    val upStr = net?.let { FormatUtils.formatSpeed(it.uploadBytesPerSec) } ?: "N/A"
+                    Text("↓ $downStr   •   ↑ $upStr", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text("Network Telemetry", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    InfoPairRow("Active Interface", net?.interfaceType ?: "N/A", "Download Speed", downStr)
+                    InfoPairRow("Upload Speed", upStr, "Total Received", net?.let { FormatUtils.formatBytes(it.totalRxBytes) } ?: "N/A")
+                    InfoPairRow("Total Transmitted", net?.let { FormatUtils.formatBytes(it.totalTxBytes) } ?: "N/A", "Scope", "Device Global")
+                }
+
+                ResourceSubTab.BAT -> {
+                    val bat = snapshot?.battery
+                    Windows11LineChart(points = batHistory, emptyMessage = "Membaca telemetri baterai...")
+                    val batTitle = bat?.let { "Battery - ${it.percent}% (${it.statusLabel})" } ?: "Battery - N/A"
+                    Text(batTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Text("Battery Telemetry", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    InfoPairRow("Power Source", bat?.pluggedLabel ?: "N/A", "Health", bat?.healthLabel ?: "N/A")
+                    InfoPairRow(
+                        "Voltage",
+                        bat?.voltageMv?.let { "$it mV" } ?: "N/A",
+                        "Temperature",
+                        bat?.temperatureCelsius?.let { String.format(Locale.US, "%.1f °C", it) } ?: "N/A"
+                    )
+                    InfoPairRow(
+                        "Current",
+                        bat?.currentMa?.let { String.format(Locale.US, "%.0f mA", it) } ?: "N/A",
+                        "Est. Power",
+                        bat?.powerWatts?.let { String.format(Locale.US, "%.2f W", it) } ?: "N/A"
+                    )
+                    InfoPairRow("Technology", bat?.technology ?: "N/A", "Status", bat?.statusLabel ?: "N/A")
+                }
+
+                ResourceSubTab.DISK -> {
+                    val volumes = snapshot?.storage?.volumes.orEmpty()
+                    Windows11LineChart(points = diskHistory, emptyMessage = "Membaca kapasitas penyimpanan...")
+                    val primaryVol = volumes.firstOrNull()
+                    val diskTitle = primaryVol?.let {
+                        String.format(Locale.US, "Storage - %.1f%% Used", it.usagePercent)
+                    } ?: "Storage - N/A"
+                    Text(diskTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    volumes.forEach { vol ->
+                        Text(vol.label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        LinearProgressIndicator(
+                            progress = { (vol.usagePercent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                        InfoPairRow("Used Space", FormatUtils.formatBytes(vol.usedBytes), "Free Space", FormatUtils.formatBytes(vol.freeBytes))
+                        InfoPairRow("Total Capacity", FormatUtils.formatBytes(vol.totalBytes), "Disk I/O Rate", "N/A (Requires Root)")
+                    }
                 }
             }
         }
@@ -316,6 +546,60 @@ private fun InfoPairRow(leftLabel: String, leftValue: String, rightLabel: String
         Column(modifier = Modifier.weight(1f)) {
             Text(rightLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(rightValue, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun SystemInformationScreen(
+    staticInfo: StaticDeviceInfo,
+    snapshot: SystemSnapshot?,
+    onBack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "← Kembali",
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { onBack() }
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            PrivilegeBadge(mode = PrivilegeMode.STANDARD)
+        }
+
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Device & OS", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                InfoPairRow("Manufacturer", staticInfo.manufacturer, "Device Model", staticInfo.model)
+                InfoPairRow("Codename", staticInfo.deviceCode, "Android Version", "Android ${staticInfo.androidVersion} (API ${staticInfo.sdkInt})")
+                Text("Build Number", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(staticInfo.buildNumber, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                Text("Kernel Version", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(staticInfo.kernelVersion, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+            }
+        }
+
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Hardware & Display", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                InfoPairRow("CPU Chipset", staticInfo.socHardware, "Board", staticInfo.board)
+                InfoPairRow("CPU Cores", staticInfo.cpuCores.toString(), "Supported ABIs", staticInfo.cpuAbi)
+                InfoPairRow("GPU Chipset", staticInfo.gpuModel, "GPU Vendor", staticInfo.gpuVendor)
+                InfoPairRow("Screen Resolution", staticInfo.screenResolution, "Density", "${staticInfo.screenDensityDpi} dpi")
+                InfoPairRow(
+                    "Total RAM",
+                    snapshot?.ram?.let { FormatUtils.formatBytes(it.totalBytes) } ?: "N/A",
+                    "Internal Storage",
+                    snapshot?.storage?.volumes?.firstOrNull()?.let { FormatUtils.formatBytes(it.totalBytes) } ?: "N/A"
+                )
+            }
         }
     }
 }
@@ -364,7 +648,7 @@ private fun SecondaryMenuPlaceholderScreen(menu: SecondaryMenu, onBack: () -> Un
                 Text(menu.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(menu.subtitle, style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    text = "Keterangan izin: ${menu.requiredPrivilege.description}. Modul ini akan diisi dengan data sistem aktual sesuai roadmap Phase 2–4.",
+                    text = "Keterangan izin: ${menu.requiredPrivilege.description}. Modul ini akan diisi dengan data sistem aktual sesuai roadmap Phase 3–4.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -388,11 +672,14 @@ private fun ModulePlaceholderScreen(title: String, privilege: PrivilegeMode, des
 }
 
 @Composable
-private fun SettingsPlaceholderScreen(
+private fun SettingsScreen(
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
     accentPreset: AccentPreset,
-    onAccentPresetChange: (AccentPreset) -> Unit
+    onAccentPresetChange: (AccentPreset) -> Unit,
+    refreshIntervalMs: Long,
+    onRefreshIntervalChange: (Long) -> Unit,
+    staticInfo: StaticDeviceInfo
 ) {
     Column(
         modifier = Modifier
@@ -415,16 +702,26 @@ private fun SettingsPlaceholderScreen(
             }
         }
 
+        Text("Monitoring Refresh Interval", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            RefreshIntervalOption.entries.forEach { opt ->
+                FilterChip(
+                    selected = refreshIntervalMs == opt.millis,
+                    onClick = { onRefreshIntervalChange(opt.millis) },
+                    label = { Text(opt.label) }
+                )
+            }
+        }
+
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        Text("System Access & Telemetry", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text("System Access & About", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         OutlinedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("• Refresh Interval & Graph Rate: Dikonfigurasi pada Phase 2")
-                Text("• Shizuku Integration: Dikonfigurasi pada Phase 3")
-                Text("• Root Access (Optional): Dikonfigurasi pada Phase 3")
-                Text("• Device Target: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
-                Text("• Package: com.krdrx.systemtaskmanager • License: GPL-3.0")
+                Text("• Shizuku Integration: Dijadwalkan pada Phase 3")
+                Text("• Root Access (Optional): Dijadwalkan pada Phase 3")
+                Text("• Device: ${staticInfo.manufacturer} ${staticInfo.model} (Android ${staticInfo.androidVersion})")
+                Text("• Version: 0.2.0-phase2 • License: GPL-3.0")
             }
         }
     }
