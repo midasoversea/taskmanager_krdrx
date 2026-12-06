@@ -220,7 +220,7 @@ class SystemHardwareMonitor(private val context: Context) {
             file.useLines { lines ->
                 lines.forEach { line ->
                     if (line.startsWith("cpu")) {
-                        val parts = line.trim().split(Regex("\s+"))
+                        val parts = line.trim().split(Regex("\\s+"))
                         if (parts.size >= 5) {
                             val label = parts[0]
                             val values = parts.drop(1).mapNotNull { it.toLongOrNull() }
@@ -305,7 +305,7 @@ class SystemHardwareMonitor(private val context: Context) {
     }
 
     private fun extractMeminfoKb(line: String): Long? {
-        return line.split(Regex("\s+")).getOrNull(1)?.toLongOrNull()
+        return line.split(Regex("\\s+")).getOrNull(1)?.toLongOrNull()
     }
 
     private fun readStorageTelemetry(): StorageTelemetry {
