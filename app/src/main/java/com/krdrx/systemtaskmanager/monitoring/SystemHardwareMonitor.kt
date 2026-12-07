@@ -14,6 +14,7 @@ import android.os.Environment
 import android.os.StatFs
 import android.os.SystemClock
 import android.system.Os
+import com.krdrx.systemtaskmanager.permissions.PrivilegeManager
 import java.io.File
 import java.util.Locale
 import javax.microedition.khronos.egl.EGL10
@@ -157,9 +158,9 @@ class SystemHardwareMonitor(private val context: Context) {
         )
     }
 
-    fun collectSnapshot(): SystemSnapshot {
+    suspend fun collectSnapshot(allowElevatedFallback: Boolean = false): SystemSnapshot {
         return SystemSnapshot(
-            cpu = readCpuTelemetry(),
+            cpu = readCpuTelemetry(allowElevatedFallback),
             ram = readRamTelemetry(),
             storage = readStorageTelemetry(),
             network = readNetworkTelemetry(),
@@ -168,7 +169,7 @@ class SystemHardwareMonitor(private val context: Context) {
         )
     }
 
-    private fun readCpuTelemetry(): CpuTelemetry {
+    private suspend fun readCpuTelemetry(allowElevatedFallback: Boolean): CpuTelemetry {
         val coreCount = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
         val clocks = (0 until coreCount).map { idx ->
             val base = "/sys/devices/system/cpu/cpu$idx/cpufreq"
@@ -181,7 +182,7 @@ class SystemHardwareMonitor(private val context: Context) {
             )
         }
 
-        val currentTimes = readProcStatTimes()
+        val currentTimes = readProcStatTimes(allowElevatedFallback)
         var totalUsage: Float? = null
         val perCoreUsage = MutableList<Float?>(coreCount) { null }
 
@@ -195,8 +196,6 @@ class SystemHardwareMonitor(private val context: Context) {
             prevCpuTimes = currentTimes
         }
 
-        // Fallback jujur berbasis frekuensi saat /proc/stat diblokir SELinux Android 11:
-        // Jangan pernah mengarang persentase beban jika /proc/stat tidak bisa dibaca.
         val temp = readCpuTemperature()
 
         return CpuTelemetry(
@@ -212,31 +211,43 @@ class SystemHardwareMonitor(private val context: Context) {
         )
     }
 
-    private fun readProcStatTimes(): Map<String, Pair<Long, Long>> {
-        return try {
+    private suspend fun readProcStatTimes(allowElevatedFallback: Boolean): Map<String, Pair<Long, Long>> {
+        val directContent = try {
             val file = File("/proc/stat")
-            if (!file.canRead()) return emptyMap()
-            val result = mutableMapOf<String, Pair<Long, Long>>()
-            file.useLines { lines ->
-                lines.forEach { line ->
-                    if (line.startsWith("cpu")) {
-                        val parts = line.trim().split(Regex("\\s+"))
-                        if (parts.size >= 5) {
-                            val label = parts[0]
-                            val values = parts.drop(1).mapNotNull { it.toLongOrNull() }
-                            if (values.size >= 4) {
-                                val idle = values[3] + values.getOrElse(4) { 0L }
-                                val total = values.sum()
-                                result[label] = total to idle
-                            }
-                        }
+            if (file.canRead()) file.readText() else null
+        } catch (_: Exception) {
+            null
+        }
+
+        val rawContent = if (!directContent.isNullOrBlank()) {
+            directContent
+        } else if (allowElevatedFallback) {
+            val res = PrivilegeManager.executeElevatedCommand("cat /proc/stat")
+            if (res.exitCode == 0 && res.stdout.isNotBlank()) res.stdout else null
+        } else {
+            null
+        } ?: return emptyMap()
+
+        return parseProcStatLines(rawContent)
+    }
+
+    private fun parseProcStatLines(content: String): Map<String, Pair<Long, Long>> {
+        val result = mutableMapOf<String, Pair<Long, Long>>()
+        content.lineSequence().forEach { line ->
+            if (line.startsWith("cpu")) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size >= 5) {
+                    val label = parts[0]
+                    val values = parts.drop(1).mapNotNull { it.toLongOrNull() }
+                    if (values.size >= 4) {
+                        val idle = values[3] + values.getOrElse(4) { 0L }
+                        val total = values.sum()
+                        result[label] = total to idle
                     }
                 }
             }
-            result
-        } catch (_: Exception) {
-            emptyMap()
         }
+        return result
     }
 
     private fun computeCpuDelta(prev: Pair<Long, Long>?, curr: Pair<Long, Long>?): Float? {
@@ -357,7 +368,6 @@ class SystemHardwareMonitor(private val context: Context) {
         prevNetTimeMs = nowMs
 
         val interfaceLabel = detectActiveNetworkInterface()
-        // Skala visual dinamis hingga 10 MB/s (10_485_760 B/s) untuk grafik garis persentase
         val totalRate = downRate + upRate
         val graphPct = ((totalRate.toFloat() / 10_485_760f) * 100f).coerceIn(0f, 100f)
 
@@ -419,7 +429,6 @@ class SystemHardwareMonitor(private val context: Context) {
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
         val rawCurrentUa = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
         val currentMa: Float? = if (rawCurrentUa != Int.MIN_VALUE && rawCurrentUa != 0) {
-            // Beberapa kernel melaporkan mikroampere (µA), sebagian kecil miliampere (mA)
             if (abs(rawCurrentUa) > 10_000) rawCurrentUa / 1000f else rawCurrentUa.toFloat()
         } else {
             null
@@ -467,7 +476,7 @@ class SystemHardwareMonitor(private val context: Context) {
         return GpuTelemetry(
             model = cachedGpuInfo.first,
             vendor = cachedGpuInfo.second,
-            utilizationPercent = null, // Tidak diekspos oleh Android SDK publik tanpa Root/node sysfs khusus
+            utilizationPercent = null,
             frequencyMhz = freqMhz,
             temperatureCelsius = null
         )
