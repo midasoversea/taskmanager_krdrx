@@ -202,10 +202,15 @@ fun TaskManagerShell(
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var activeSecondaryMenu by rememberSaveable { mutableStateOf<SecondaryMenu?>(null) }
 
-    // Loop telemetri hardware (Resources)
-    LaunchedEffect(refreshIntervalMs) {
+    val allowElevatedProcStat =
+        privilegeStatus.activeMode == PrivilegeMode.SHIZUKU || privilegeStatus.activeMode == PrivilegeMode.ROOT
+
+    // Loop telemetri hardware (Resources) dengan dukungan fallback Shizuku/Root untuk /proc/stat
+    LaunchedEffect(refreshIntervalMs, allowElevatedProcStat) {
         while (true) {
-            val next = withContext(Dispatchers.IO) { monitor.collectSnapshot() }
+            val next = withContext(Dispatchers.IO) {
+                monitor.collectSnapshot(allowElevatedFallback = allowElevatedProcStat)
+            }
             snapshot = next
 
             next.cpu.totalUsagePercent?.let { appendPoint(cpuHistory, it) }
