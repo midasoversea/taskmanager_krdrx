@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -46,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -54,11 +56,14 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,14 +76,24 @@ import androidx.compose.ui.unit.dp
 import com.krdrx.systemtaskmanager.core.AccentPreset
 import com.krdrx.systemtaskmanager.core.PrivilegeMode
 import com.krdrx.systemtaskmanager.core.ThemeMode
+import com.krdrx.systemtaskmanager.data.ProcessItem
+import com.krdrx.systemtaskmanager.data.ProcessRepository
+import com.krdrx.systemtaskmanager.data.ProcessSnapshotResult
 import com.krdrx.systemtaskmanager.monitoring.FormatUtils
 import com.krdrx.systemtaskmanager.monitoring.StaticDeviceInfo
 import com.krdrx.systemtaskmanager.monitoring.SystemHardwareMonitor
 import com.krdrx.systemtaskmanager.monitoring.SystemSnapshot
+import com.krdrx.systemtaskmanager.permissions.PrivilegeManager
+import com.krdrx.systemtaskmanager.permissions.PrivilegeStatus
+import com.krdrx.systemtaskmanager.ui.components.DetailsScreen
+import com.krdrx.systemtaskmanager.ui.components.ProcessInspectorScreen
+import com.krdrx.systemtaskmanager.ui.components.ProcessesScreen
 import com.krdrx.systemtaskmanager.ui.components.Windows11LineChart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
 import java.util.Locale
 
 enum class MainTab(val title: String, val icon: ImageVector) {
@@ -99,12 +114,12 @@ enum class ResourceSubTab(val shortLabel: String, val fullTitle: String, val ico
 
 enum class SecondaryMenu(val title: String, val subtitle: String, val requiredPrivilege: PrivilegeMode, val icon: ImageVector) {
     SYSTEM_INFO("System Information", "Spesifikasi lengkap SoC, Kernel, RAM, & Layar", PrivilegeMode.STANDARD, Icons.Outlined.Info),
+    PROCESS_INSPECTOR("Process Inspector", "Inspeksi PID, UID, state, memori, & kontrol proses", PrivilegeMode.SHIZUKU, Icons.Outlined.Apps),
     APP_HISTORY("App History", "Riwayat CPU, jaringan, & konsumsi baterai aplikasi", PrivilegeMode.STANDARD, Icons.Outlined.History),
     STARTUP_APPS("Startup Apps", "Aplikasi dengan receiver BOOT_COMPLETED", PrivilegeMode.SHIZUKU, Icons.Outlined.PowerSettingsNew),
     USERS("Users", "Profil pengguna Android & daftar paket per UID", PrivilegeMode.STANDARD, Icons.Outlined.PeopleOutline),
     SERVICES("Services", "Layanan Android & status foreground service", PrivilegeMode.SHIZUKU, Icons.Outlined.Build),
-    RESOURCE_MONITOR("Resource Monitor", "Pemantauan mendalam per proses & aktivitas I/O", PrivilegeMode.ROOT, Icons.Outlined.ListAlt),
-    PROCESS_INSPECTOR("Process Inspector", "Inspeksi PID, UID, state, memori, & komponen", PrivilegeMode.SHIZUKU, Icons.Outlined.Apps)
+    RESOURCE_MONITOR("Resource Monitor", "Pemantauan mendalam per proses & aktivitas I/O", PrivilegeMode.ROOT, Icons.Outlined.ListAlt)
 }
 
 enum class RefreshIntervalOption(val label: String, val millis: Long) {
@@ -125,10 +140,55 @@ fun TaskManagerShell(
     onRefreshIntervalChange: (Long) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val monitor = remember(context) { SystemHardwareMonitor(context.applicationContext) }
+    val processRepo = remember(context) { ProcessRepository(context.applicationContext) }
     val staticInfo = remember(monitor) { monitor.getStaticDeviceInfo() }
 
+    var privilegeStatus by remember {
+        mutableStateOf(
+            PrivilegeStatus(
+                activeMode = PrivilegeMode.STANDARD,
+                shizukuRunning = false,
+                shizukuGranted = false,
+                rootAvailable = false
+            )
+        )
+    }
+    var privilegeTrigger by remember { mutableIntStateOf(0) }
+    var processRefreshTrigger by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(Unit) {
+        val permListener = Shizuku.OnRequestPermissionResultListener { _, _ ->
+            privilegeTrigger++
+            processRefreshTrigger++
+        }
+        val binderListener = Shizuku.OnBinderReceivedListener {
+            privilegeTrigger++
+            processRefreshTrigger++
+        }
+        try {
+            Shizuku.addRequestPermissionResultListener(permListener)
+            Shizuku.addBinderReceivedListener(binderListener)
+        } catch (_: Throwable) {
+        }
+        onDispose {
+            try {
+                Shizuku.removeRequestPermissionResultListener(permListener)
+                Shizuku.removeBinderReceivedListener(binderListener)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    LaunchedEffect(privilegeTrigger) {
+        privilegeStatus = PrivilegeManager.inspectPrivilegeStatus(forceRootRecheck = privilegeTrigger > 0)
+    }
+
     var snapshot by remember { mutableStateOf<SystemSnapshot?>(null) }
+    var processSnapshot by remember { mutableStateOf<ProcessSnapshotResult?>(null) }
+    var inspectedProcess by remember { mutableStateOf<ProcessItem?>(null) }
+    var inspectorFeedback by remember { mutableStateOf<String?>(null) }
 
     val cpuHistory = remember { mutableStateListOf<Float>() }
     val ramHistory = remember { mutableStateListOf<Float>() }
@@ -137,6 +197,12 @@ fun TaskManagerShell(
     val diskHistory = remember { mutableStateListOf<Float>() }
     val gpuHistory = remember { mutableStateListOf<Float>() }
 
+    var selectedTab by rememberSaveable { mutableStateOf(MainTab.RESOURCES) }
+    var selectedResource by rememberSaveable { mutableStateOf(ResourceSubTab.CPU) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var activeSecondaryMenu by rememberSaveable { mutableStateOf<SecondaryMenu?>(null) }
+
+    // Loop telemetri hardware (Resources)
     LaunchedEffect(refreshIntervalMs) {
         while (true) {
             val next = withContext(Dispatchers.IO) { monitor.collectSnapshot() }
@@ -153,10 +219,25 @@ fun TaskManagerShell(
         }
     }
 
-    var selectedTab by rememberSaveable { mutableStateOf(MainTab.RESOURCES) }
-    var selectedResource by rememberSaveable { mutableStateOf(ResourceSubTab.CPU) }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
-    var activeSecondaryMenu by rememberSaveable { mutableStateOf<SecondaryMenu?>(null) }
+    // Loop daftar proses (Processes / Details / Inspector)
+    LaunchedEffect(selectedTab, activeSecondaryMenu, privilegeStatus.activeMode, processRefreshTrigger, refreshIntervalMs) {
+        val needsProcessPolling = !showSettings && (
+            selectedTab == MainTab.PROCESSES ||
+                selectedTab == MainTab.DETAILS ||
+                activeSecondaryMenu == SecondaryMenu.PROCESS_INSPECTOR
+            )
+        if (needsProcessPolling) {
+            while (true) {
+                val res = processRepo.fetchProcesses(privilegeStatus.activeMode)
+                processSnapshot = res
+                inspectedProcess?.let { current ->
+                    val updated = res.processes.find { it.pid == current.pid }
+                    if (updated != null) inspectedProcess = updated
+                }
+                delay(refreshIntervalMs.coerceAtLeast(1000L))
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -174,7 +255,7 @@ fun TaskManagerShell(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            PrivilegeBadge(mode = PrivilegeMode.STANDARD)
+                            PrivilegeBadge(mode = privilegeStatus.activeMode)
                         }
                     },
                     actions = {
@@ -240,12 +321,51 @@ fun TaskManagerShell(
                     onAccentPresetChange = onAccentPresetChange,
                     refreshIntervalMs = refreshIntervalMs,
                     onRefreshIntervalChange = onRefreshIntervalChange,
+                    privilegeStatus = privilegeStatus,
+                    onRequestShizuku = {
+                        PrivilegeManager.requestShizukuPermission()
+                        privilegeTrigger++
+                    },
+                    onRecheckPrivileges = {
+                        privilegeTrigger++
+                        processRefreshTrigger++
+                    },
                     staticInfo = staticInfo
                 )
                 activeSecondaryMenu == SecondaryMenu.SYSTEM_INFO -> SystemInformationScreen(
                     staticInfo = staticInfo,
                     snapshot = snapshot,
+                    privilegeMode = privilegeStatus.activeMode,
                     onBack = { activeSecondaryMenu = null }
+                )
+                activeSecondaryMenu == SecondaryMenu.PROCESS_INSPECTOR -> ProcessInspectorScreen(
+                    process = inspectedProcess,
+                    privilegeStatus = privilegeStatus,
+                    actionFeedback = inspectorFeedback,
+                    onBack = {
+                        inspectorFeedback = null
+                        activeSecondaryMenu = null
+                    },
+                    onForceStop = { pkg ->
+                        scope.launch {
+                            val result = processRepo.forceStopPackage(pkg)
+                            inspectorFeedback = result.fold(
+                                onSuccess = { it },
+                                onFailure = { "Error: ${it.message}" }
+                            )
+                            processRefreshTrigger++
+                        }
+                    },
+                    onKillPid = { pid ->
+                        scope.launch {
+                            val result = processRepo.killProcessByPid(pid)
+                            inspectorFeedback = result.fold(
+                                onSuccess = { it },
+                                onFailure = { "Error: ${it.message}" }
+                            )
+                            processRefreshTrigger++
+                        }
+                    }
                 )
                 activeSecondaryMenu != null -> SecondaryMenuPlaceholderScreen(activeSecondaryMenu!!) { activeSecondaryMenu = null }
                 selectedTab == MainTab.RESOURCES -> ResourcesSplitLayout(
@@ -259,15 +379,33 @@ fun TaskManagerShell(
                     diskHistory = diskHistory,
                     gpuHistory = gpuHistory
                 )
-                selectedTab == MainTab.PROCESSES -> ModulePlaceholderScreen(
-                    "Processes",
-                    PrivilegeMode.SHIZUKU,
-                    "Tabel proses Windows 11 style (Name, Status, CPU, Memory, Disk, Network, Battery) siap dihubungkan pada Phase 3."
+                selectedTab == MainTab.PROCESSES -> ProcessesScreen(
+                    snapshotResult = processSnapshot,
+                    privilegeStatus = privilegeStatus,
+                    onRequestShizuku = {
+                        PrivilegeManager.requestShizukuPermission()
+                        privilegeTrigger++
+                    },
+                    onRefreshNow = { processRefreshTrigger++ },
+                    onInspectProcess = { item ->
+                        inspectedProcess = item
+                        inspectorFeedback = null
+                        activeSecondaryMenu = SecondaryMenu.PROCESS_INSPECTOR
+                    }
                 )
-                selectedTab == MainTab.DETAILS -> ModulePlaceholderScreen(
-                    "Details",
-                    PrivilegeMode.SHIZUKU,
-                    "Tabel teknis proses (Process Name, PID, Status, User/UID, CPU, Memory, Package Name, Priority) siap dihubungkan pada Phase 3."
+                selectedTab == MainTab.DETAILS -> DetailsScreen(
+                    snapshotResult = processSnapshot,
+                    privilegeStatus = privilegeStatus,
+                    onRequestShizuku = {
+                        PrivilegeManager.requestShizukuPermission()
+                        privilegeTrigger++
+                    },
+                    onRefreshNow = { processRefreshTrigger++ },
+                    onInspectProcess = { item ->
+                        inspectedProcess = item
+                        inspectorFeedback = null
+                        activeSecondaryMenu = SecondaryMenu.PROCESS_INSPECTOR
+                    }
                 )
                 selectedTab == MainTab.MORE -> MoreMenuHubScreen { activeSecondaryMenu = it }
             }
@@ -554,6 +692,7 @@ private fun InfoPairRow(leftLabel: String, leftValue: String, rightLabel: String
 private fun SystemInformationScreen(
     staticInfo: StaticDeviceInfo,
     snapshot: SystemSnapshot?,
+    privilegeMode: PrivilegeMode,
     onBack: () -> Unit
 ) {
     Column(
@@ -571,7 +710,7 @@ private fun SystemInformationScreen(
                 modifier = Modifier.clickable { onBack() }
             )
             Spacer(modifier = Modifier.weight(1f))
-            PrivilegeBadge(mode = PrivilegeMode.STANDARD)
+            PrivilegeBadge(mode = privilegeMode)
         }
 
         OutlinedCard(modifier = Modifier.fillMaxWidth()) {
@@ -648,25 +787,11 @@ private fun SecondaryMenuPlaceholderScreen(menu: SecondaryMenu, onBack: () -> Un
                 Text(menu.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(menu.subtitle, style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    text = "Keterangan izin: ${menu.requiredPrivilege.description}. Modul ini akan diisi dengan data sistem aktual sesuai roadmap Phase 3–4.",
+                    text = "Keterangan izin: ${menu.requiredPrivilege.description}. Modul ini akan diisi dengan data sistem aktual sesuai roadmap Phase 4.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun ModulePlaceholderScreen(title: String, privilege: PrivilegeMode, description: String) {
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-            Spacer(modifier = Modifier.width(8.dp))
-            PrivilegeBadge(mode = privilege)
-        }
-        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-            Text(text = description, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
         }
     }
 }
@@ -679,6 +804,9 @@ private fun SettingsScreen(
     onAccentPresetChange: (AccentPreset) -> Unit,
     refreshIntervalMs: Long,
     onRefreshIntervalChange: (Long) -> Unit,
+    privilegeStatus: PrivilegeStatus,
+    onRequestShizuku: () -> Unit,
+    onRecheckPrivileges: () -> Unit,
     staticInfo: StaticDeviceInfo
 ) {
     Column(
@@ -715,13 +843,33 @@ private fun SettingsScreen(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-        Text("System Access & About", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text("Privilege & System Access (Shizuku / Root)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("• Mode Aktif Saat Ini: ${privilegeStatus.activeMode.label}", fontWeight = FontWeight.SemiBold)
+                Text("• Layanan Shizuku: ${if (privilegeStatus.shizukuRunning) "Berjalan" else "Tidak Aktif"}")
+                Text("• Izin Shizuku: ${if (privilegeStatus.shizukuGranted) "Diizinkan (Granted)" else "Belum Diizinkan"}")
+                Text("• Akses Root (su): ${if (privilegeStatus.rootAvailable) "Tersedia (UID 0)" else "Tidak Tersedia"}")
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (privilegeStatus.shizukuRunning && !privilegeStatus.shizukuGranted) {
+                        Button(onClick = onRequestShizuku) {
+                            Text("Minta Izin Shizuku")
+                        }
+                    }
+                    OutlinedButton(onClick = onRecheckPrivileges) {
+                        Text("Periksa Ulang Izin")
+                    }
+                }
+            }
+        }
+
+        Text("About Application", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         OutlinedCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("• Shizuku Integration: Dijadwalkan pada Phase 3")
-                Text("• Root Access (Optional): Dijadwalkan pada Phase 3")
                 Text("• Device: ${staticInfo.manufacturer} ${staticInfo.model} (Android ${staticInfo.androidVersion})")
-                Text("• Version: 0.2.0-phase2 • License: GPL-3.0")
+                Text("• Package: com.krdrx.systemtaskmanager")
+                Text("• Version: 0.3.0-phase3 (Build 3) • License: GPL-3.0")
             }
         }
     }
