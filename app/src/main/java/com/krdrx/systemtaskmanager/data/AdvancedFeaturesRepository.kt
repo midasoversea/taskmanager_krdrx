@@ -416,7 +416,7 @@ class AdvancedFeaturesRepository(private val context: Context) {
                 var tcp = 0
                 var udp = 0
                 netRes.stdout.lineSequence().forEach { line ->
-                    val parts = line.trim().split(Regex("\s+"))
+                    val parts = line.trim().split(Regex("\\s+"))
                     val count = (parts.firstOrNull()?.toIntOrNull() ?: 1) - 1
                     val path = parts.getOrNull(1) ?: ""
                     if (path.contains("tcp")) tcp += count.coerceAtLeast(0)
@@ -450,10 +450,10 @@ class AdvancedFeaturesRepository(private val context: Context) {
             DeepProcessResource(
                 pid = proc.pid,
                 uid = proc.uid,
-                name = proc.name,
-                packageName = proc.packageName,
+                name = proc.processName,
+                packageName = proc.packageName ?: proc.processName,
                 cpuPercent = proc.cpuPercent,
-                rssKb = proc.rssKb,
+                rssKb = proc.memoryRssKb,
                 diskReadBytes = readB,
                 diskWriteBytes = writeB,
                 openSocketsCount = fdSockets
