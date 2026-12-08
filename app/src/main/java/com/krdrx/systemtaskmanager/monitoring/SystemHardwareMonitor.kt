@@ -165,7 +165,7 @@ class SystemHardwareMonitor(private val context: Context) {
             storage = readStorageTelemetry(),
             network = readNetworkTelemetry(),
             battery = readBatteryTelemetry(),
-            gpu = readGpuTelemetry()
+            gpu = readGpuTelemetry(allowElevatedFallback)
         )
     }
 
@@ -196,7 +196,7 @@ class SystemHardwareMonitor(private val context: Context) {
             prevCpuTimes = currentTimes
         }
 
-        val temp = readCpuTemperature()
+        val temp = readThermalTemperature(listOf("cpu", "soc", "mtktscpu", "ap"), allowElevatedFallback)
 
         return CpuTelemetry(
             totalUsagePercent = totalUsage,
@@ -212,22 +212,7 @@ class SystemHardwareMonitor(private val context: Context) {
     }
 
     private suspend fun readProcStatTimes(allowElevatedFallback: Boolean): Map<String, Pair<Long, Long>> {
-        val directContent = try {
-            val file = File("/proc/stat")
-            if (file.canRead()) file.readText() else null
-        } catch (_: Exception) {
-            null
-        }
-
-        val rawContent = if (!directContent.isNullOrBlank()) {
-            directContent
-        } else if (allowElevatedFallback) {
-            val res = PrivilegeManager.executeElevatedCommand("cat /proc/stat")
-            if (res.exitCode == 0 && res.stdout.isNotBlank()) res.stdout else null
-        } else {
-            null
-        } ?: return emptyMap()
-
+        val rawContent = readSystemNode("/proc/stat", allowElevatedFallback) ?: return emptyMap()
         return parseProcStatLines(rawContent)
     }
 
@@ -259,22 +244,46 @@ class SystemHardwareMonitor(private val context: Context) {
         return ((active.toFloat() / totalDelta.toFloat()) * 100f).coerceIn(0f, 100f)
     }
 
-    private fun readCpuTemperature(): Float? {
-        return try {
+    private suspend fun readThermalTemperature(
+        keywords: List<String>,
+        allowElevatedFallback: Boolean
+    ): Float? {
+        try {
             val thermalDir = File("/sys/class/thermal")
-            val zones = thermalDir.listFiles { f -> f.name.startsWith("thermal_zone") } ?: return null
-            for (zone in zones.sortedBy { it.name }) {
-                val type = readTextFile("${zone.absolutePath}/type")?.lowercase(Locale.US) ?: ""
-                if (type.contains("cpu") || type.contains("soc") || type.contains("mtktscpu") || type.contains("ap")) {
-                    val raw = readLongFile("${zone.absolutePath}/temp") ?: continue
-                    val celsius = if (raw > 1000L) raw / 1000f else raw.toFloat()
-                    if (celsius in 15f..115f) return celsius
+            val zones = thermalDir.listFiles { f -> f.name.startsWith("thermal_zone") }
+            if (!zones.isNullOrEmpty()) {
+                for (zone in zones.sortedBy { it.name }) {
+                    val type = readSystemNode("${zone.absolutePath}/type", allowElevatedFallback)
+                        ?.lowercase(Locale.US) ?: continue
+                    if (keywords.any { type.contains(it) }) {
+                        val raw = readSystemNode("${zone.absolutePath}/temp", allowElevatedFallback)
+                            ?.trim()?.toLongOrNull() ?: continue
+                        val celsius = if (raw > 1000L) raw / 1000f else raw.toFloat()
+                        if (celsius in 15f..115f) return celsius
+                    }
                 }
             }
-            null
         } catch (_: Exception) {
-            null
         }
+
+        if (allowElevatedFallback) {
+            val res = PrivilegeManager.executeElevatedCommand(
+                "for z in /sys/class/thermal/thermal_zone*; do echo \"$(cat \$z/type 2>/dev/null):$(cat \$z/temp 2>/dev/null)\"; done"
+            )
+            if (res.exitCode == 0 && res.stdout.isNotBlank()) {
+                for (line in res.stdout.lineSequence()) {
+                    val idx = line.indexOf(':')
+                    if (idx <= 0) continue
+                    val type = line.substring(0, idx).trim().lowercase(Locale.US)
+                    val raw = line.substring(idx + 1).trim().toLongOrNull() ?: continue
+                    if (keywords.any { type.contains(it) }) {
+                        val celsius = if (raw > 1000L) raw / 1000f else raw.toFloat()
+                        if (celsius in 15f..115f) return celsius
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun readRamTelemetry(): RamTelemetry {
@@ -465,21 +474,65 @@ class SystemHardwareMonitor(private val context: Context) {
         )
     }
 
-    private fun readGpuTelemetry(): GpuTelemetry {
-        val freqMhz = listOf(
-            "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
-            "/sys/class/misc/mali0/device/devfreq/gpufreq/cur_freq"
-        ).firstNotNullOfOrNull { path ->
-            readLongFile(path)?.let { hz -> if (hz > 1_000_000L) (hz / 1_000_000L).toInt() else (hz / 1000L).toInt() }
+    private suspend fun readGpuTelemetry(allowElevatedFallback: Boolean): GpuTelemetry {
+        val freqPaths = listOf(
+            "/sys/class/misc/mali0/device/devfreq/gpufreq/cur_freq",
+            "/sys/devices/platform/13040000.mali/devfreq/13040000.mali/cur_freq",
+            "/sys/class/devfreq/13040000.mali/cur_freq",
+            "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq"
+        )
+        var freqMhz: Int? = null
+        for (path in freqPaths) {
+            val raw = readSystemNode(path, allowElevatedFallback)?.trim()?.toLongOrNull()
+            if (raw != null && raw > 0L) {
+                freqMhz = if (raw > 1_000_000L) (raw / 1_000_000L).toInt() else (raw / 1000L).toInt()
+                break
+            }
         }
+        if (freqMhz == null) {
+            val mtkDump = readSystemNode("/proc/gpufreq/gpufreq_var_dump", allowElevatedFallback)
+            if (!mtkDump.isNullOrBlank()) {
+                val match = Regex("freq:\\s*(\\d+)", RegexOption.IGNORE_CASE).find(mtkDump)
+                val khz = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+                if (khz != null && khz > 0L) {
+                    freqMhz = if (khz > 1_000_000L) (khz / 1_000_000L).toInt() else (khz / 1000L).toInt()
+                }
+            }
+        }
+
+        val loadPaths = listOf(
+            "/sys/module/ged/parameters/gpu_loading",
+            "/sys/kernel/ged/hal/gpu_utilization",
+            "/sys/class/misc/mali0/device/utilization"
+        )
+        var utilization: Float? = null
+        for (path in loadPaths) {
+            val raw = readSystemNode(path, allowElevatedFallback)?.trim() ?: continue
+            val firstToken = raw.split(Regex("[\\s,]+")).firstOrNull()?.toFloatOrNull()
+            if (firstToken != null && firstToken in 0f..100f) {
+                utilization = firstToken
+                break
+            }
+        }
+
+        val gpuTemp = readThermalTemperature(listOf("mtktsgpu", "gpu"), allowElevatedFallback)
 
         return GpuTelemetry(
             model = cachedGpuInfo.first,
             vendor = cachedGpuInfo.second,
-            utilizationPercent = null,
+            utilizationPercent = utilization,
             frequencyMhz = freqMhz,
-            temperatureCelsius = null
+            temperatureCelsius = gpuTemp
         )
+    }
+
+    private suspend fun readSystemNode(path: String, allowElevatedFallback: Boolean): String? {
+        val direct = readTextFile(path)
+        if (!direct.isNullOrBlank()) return direct
+        if (!allowElevatedFallback) return null
+
+        val res = PrivilegeManager.executeElevatedCommand("cat $path 2>/dev/null")
+        return if (res.exitCode == 0 && res.stdout.isNotBlank()) res.stdout.trim() else null
     }
 
     private fun detectGpuRenderer(): Pair<String, String> {
