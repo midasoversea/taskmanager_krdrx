@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import com.krdrx.systemtaskmanager.core.AccentPreset
 import com.krdrx.systemtaskmanager.core.PrivilegeMode
 import com.krdrx.systemtaskmanager.core.ThemeMode
+import com.krdrx.systemtaskmanager.data.AdvancedFeaturesRepository
 import com.krdrx.systemtaskmanager.data.ProcessItem
 import com.krdrx.systemtaskmanager.data.ProcessRepository
 import com.krdrx.systemtaskmanager.data.ProcessSnapshotResult
@@ -85,9 +86,14 @@ import com.krdrx.systemtaskmanager.monitoring.SystemHardwareMonitor
 import com.krdrx.systemtaskmanager.monitoring.SystemSnapshot
 import com.krdrx.systemtaskmanager.permissions.PrivilegeManager
 import com.krdrx.systemtaskmanager.permissions.PrivilegeStatus
+import com.krdrx.systemtaskmanager.ui.components.AppHistoryScreen
 import com.krdrx.systemtaskmanager.ui.components.DetailsScreen
 import com.krdrx.systemtaskmanager.ui.components.ProcessInspectorScreen
 import com.krdrx.systemtaskmanager.ui.components.ProcessesScreen
+import com.krdrx.systemtaskmanager.ui.components.ResourceMonitorScreen
+import com.krdrx.systemtaskmanager.ui.components.ServicesScreen
+import com.krdrx.systemtaskmanager.ui.components.StartupAppsScreen
+import com.krdrx.systemtaskmanager.ui.components.UsersScreen
 import com.krdrx.systemtaskmanager.ui.components.Windows11LineChart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -106,7 +112,6 @@ enum class MainTab(val title: String, val icon: ImageVector) {
 enum class ResourceSubTab(val shortLabel: String, val fullTitle: String, val icon: ImageVector) {
     CPU("CPU", "CPU Performance", Icons.Outlined.DeveloperBoard),
     RAM("RAM", "Memory (RAM)", Icons.Outlined.Memory),
-    GPU("GPU", "GPU Performance", Icons.Outlined.Memory),
     NET("NET", "Network Activity", Icons.Outlined.Wifi),
     BAT("BAT", "Battery Telemetry", Icons.Outlined.BatteryChargingFull),
     DISK("DISK", "Storage I/O", Icons.Outlined.Storage)
@@ -115,11 +120,11 @@ enum class ResourceSubTab(val shortLabel: String, val fullTitle: String, val ico
 enum class SecondaryMenu(val title: String, val subtitle: String, val requiredPrivilege: PrivilegeMode, val icon: ImageVector) {
     SYSTEM_INFO("System Information", "Spesifikasi lengkap SoC, Kernel, RAM, & Layar", PrivilegeMode.STANDARD, Icons.Outlined.Info),
     PROCESS_INSPECTOR("Process Inspector", "Inspeksi PID, UID, state, memori, & kontrol proses", PrivilegeMode.SHIZUKU, Icons.Outlined.Apps),
-    APP_HISTORY("App History", "Riwayat CPU, jaringan, & konsumsi baterai aplikasi", PrivilegeMode.STANDARD, Icons.Outlined.History),
+    APP_HISTORY("App History", "Riwayat layar aktif & pemakaian data Wi-Fi/Seluler", PrivilegeMode.STANDARD, Icons.Outlined.History),
     STARTUP_APPS("Startup Apps", "Aplikasi dengan receiver BOOT_COMPLETED", PrivilegeMode.SHIZUKU, Icons.Outlined.PowerSettingsNew),
     USERS("Users", "Profil pengguna Android & daftar paket per UID", PrivilegeMode.STANDARD, Icons.Outlined.PeopleOutline),
     SERVICES("Services", "Layanan Android & status foreground service", PrivilegeMode.SHIZUKU, Icons.Outlined.Build),
-    RESOURCE_MONITOR("Resource Monitor", "Pemantauan mendalam per proses & aktivitas I/O", PrivilegeMode.ROOT, Icons.Outlined.ListAlt)
+    RESOURCE_MONITOR("Resource Monitor", "Pemantauan mendalam per proses, soket, & Disk I/O", PrivilegeMode.ROOT, Icons.Outlined.ListAlt)
 }
 
 enum class RefreshIntervalOption(val label: String, val millis: Long) {
@@ -143,6 +148,7 @@ fun TaskManagerShell(
     val scope = rememberCoroutineScope()
     val monitor = remember(context) { SystemHardwareMonitor(context.applicationContext) }
     val processRepo = remember(context) { ProcessRepository(context.applicationContext) }
+    val advancedRepo = remember(context) { AdvancedFeaturesRepository(context.applicationContext) }
     val staticInfo = remember(monitor) { monitor.getStaticDeviceInfo() }
 
     var privilegeStatus by remember {
@@ -195,7 +201,6 @@ fun TaskManagerShell(
     val netHistory = remember { mutableStateListOf<Float>() }
     val batHistory = remember { mutableStateListOf<Float>() }
     val diskHistory = remember { mutableStateListOf<Float>() }
-    val gpuHistory = remember { mutableStateListOf<Float>() }
 
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.RESOURCES) }
     var selectedResource by rememberSaveable { mutableStateOf(ResourceSubTab.CPU) }
@@ -205,7 +210,6 @@ fun TaskManagerShell(
     val allowElevatedProcStat =
         privilegeStatus.activeMode == PrivilegeMode.SHIZUKU || privilegeStatus.activeMode == PrivilegeMode.ROOT
 
-    // Loop telemetri hardware (Resources) dengan dukungan fallback Shizuku/Root untuk /proc/stat
     LaunchedEffect(refreshIntervalMs, allowElevatedProcStat) {
         while (true) {
             val next = withContext(Dispatchers.IO) {
@@ -218,13 +222,11 @@ fun TaskManagerShell(
             appendPoint(netHistory, next.network.graphLoadPercent)
             appendPoint(batHistory, next.battery.percent.toFloat())
             next.storage.volumes.firstOrNull()?.let { appendPoint(diskHistory, it.usagePercent) }
-            next.gpu.utilizationPercent?.let { appendPoint(gpuHistory, it) }
 
             delay(refreshIntervalMs)
         }
     }
 
-    // Loop daftar proses (Processes / Details / Inspector)
     LaunchedEffect(selectedTab, activeSecondaryMenu, privilegeStatus.activeMode, processRefreshTrigger, refreshIntervalMs) {
         val needsProcessPolling = !showSettings && (
             selectedTab == MainTab.PROCESSES ||
@@ -372,7 +374,30 @@ fun TaskManagerShell(
                         }
                     }
                 )
-                activeSecondaryMenu != null -> SecondaryMenuPlaceholderScreen(activeSecondaryMenu!!) { activeSecondaryMenu = null }
+                activeSecondaryMenu == SecondaryMenu.APP_HISTORY -> AppHistoryScreen(
+                    repo = advancedRepo,
+                    onBack = { activeSecondaryMenu = null }
+                )
+                activeSecondaryMenu == SecondaryMenu.STARTUP_APPS -> StartupAppsScreen(
+                    repo = advancedRepo,
+                    privilegeMode = privilegeStatus.activeMode,
+                    onBack = { activeSecondaryMenu = null }
+                )
+                activeSecondaryMenu == SecondaryMenu.USERS -> UsersScreen(
+                    repo = advancedRepo,
+                    onBack = { activeSecondaryMenu = null }
+                )
+                activeSecondaryMenu == SecondaryMenu.SERVICES -> ServicesScreen(
+                    repo = advancedRepo,
+                    privilegeMode = privilegeStatus.activeMode,
+                    onBack = { activeSecondaryMenu = null }
+                )
+                activeSecondaryMenu == SecondaryMenu.RESOURCE_MONITOR -> ResourceMonitorScreen(
+                    repo = advancedRepo,
+                    processRepo = processRepo,
+                    privilegeMode = privilegeStatus.activeMode,
+                    onBack = { activeSecondaryMenu = null }
+                )
                 selectedTab == MainTab.RESOURCES -> ResourcesSplitLayout(
                     selectedResource = selectedResource,
                     onSelectResource = { selectedResource = it },
@@ -381,8 +406,7 @@ fun TaskManagerShell(
                     ramHistory = ramHistory,
                     netHistory = netHistory,
                     batHistory = batHistory,
-                    diskHistory = diskHistory,
-                    gpuHistory = gpuHistory
+                    diskHistory = diskHistory
                 )
                 selectedTab == MainTab.PROCESSES -> ProcessesScreen(
                     snapshotResult = processSnapshot,
@@ -447,8 +471,7 @@ private fun ResourcesSplitLayout(
     ramHistory: List<Float>,
     netHistory: List<Float>,
     batHistory: List<Float>,
-    diskHistory: List<Float>,
-    gpuHistory: List<Float>
+    diskHistory: List<Float>
 ) {
     Row(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -594,28 +617,6 @@ private fun ResourcesSplitLayout(
                     )
                 }
 
-                ResourceSubTab.GPU -> {
-                    val gpu = snapshot?.gpu
-                    Windows11LineChart(
-                        points = gpuHistory,
-                        emptyMessage = "N/A (Load GPU tidak diekspos API Android 11)"
-                    )
-                    val gpuHeadline = gpu?.utilizationPercent?.let {
-                        String.format(Locale.US, "GPU - %.1f%%", it)
-                    } ?: "GPU - N/A"
-                    Text(gpuHeadline, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                    Text("Graphics Processor", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                    InfoPairRow("GPU Model", gpu?.model ?: "N/A", "Vendor", gpu?.vendor ?: "N/A")
-                    InfoPairRow(
-                        "Frequency",
-                        gpu?.frequencyMhz?.let { "$it MHz" } ?: "N/A",
-                        "Temperature",
-                        gpu?.temperatureCelsius?.let { String.format(Locale.US, "%.1f °C", it) } ?: "N/A"
-                    )
-                }
-
                 ResourceSubTab.NET -> {
                     val net = snapshot?.network
                     Windows11LineChart(points = netHistory, emptyMessage = "Memantau trafik jaringan...")
@@ -671,7 +672,7 @@ private fun ResourcesSplitLayout(
                             modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
                         )
                         InfoPairRow("Used Space", FormatUtils.formatBytes(vol.usedBytes), "Free Space", FormatUtils.formatBytes(vol.freeBytes))
-                        InfoPairRow("Total Capacity", FormatUtils.formatBytes(vol.totalBytes), "Disk I/O Rate", "N/A (Requires Root)")
+                        InfoPairRow("Total Capacity", FormatUtils.formatBytes(vol.totalBytes), "Disk I/O Rate", "Lihat Resource Monitor")
                     }
                 }
             }
@@ -775,33 +776,6 @@ private fun MoreMenuHubScreen(onOpenMenu: (SecondaryMenu) -> Unit) {
 }
 
 @Composable
-private fun SecondaryMenuPlaceholderScreen(menu: SecondaryMenu, onBack: () -> Unit) {
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "← Kembali ke More",
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.clickable { onBack() }
-            )
-            Spacer(modifier = Modifier.weight(1f))
-            PrivilegeBadge(mode = menu.requiredPrivilege)
-        }
-        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(menu.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text(menu.subtitle, style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    text = "Keterangan izin: ${menu.requiredPrivilege.description}. Modul ini akan diisi dengan data sistem aktual sesuai roadmap Phase 4.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun SettingsScreen(
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
@@ -874,7 +848,7 @@ private fun SettingsScreen(
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("• Device: ${staticInfo.manufacturer} ${staticInfo.model} (Android ${staticInfo.androidVersion})")
                 Text("• Package: com.krdrx.systemtaskmanager")
-                Text("• Version: 0.3.0-phase3 (Build 3) • License: GPL-3.0")
+                Text("• Version: 0.4.0-phase4 (Build 4) • License: GPL-3.0")
             }
         }
     }
