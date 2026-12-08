@@ -230,22 +230,26 @@ class AdvancedFeaturesRepository(private val context: Context) {
     suspend fun fetchStartupApps(includeSystem: Boolean): List<StartupAppEntry> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_BOOT_COMPLETED)
-        val flags = PackageManager.GET_RECEIVERS or
-            PackageManager.MATCH_DISABLED_COMPONENTS or
-            PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
+        val flags = PackageManager.GET_RECEIVERS or PackageManager.MATCH_DISABLED_COMPONENTS
         val receivers = pm.queryBroadcastReceivers(intent, flags)
+
+        val restrictedPkgs = mutableSetOf<String>()
+        val isRoot = PrivilegeManager.checkRootAvailable()
+        if (!isRoot) {
+            val opsRes = PrivilegeManager.executeElevatedCommand("cmd appops query-op --user 0 RUN_IN_BACKGROUND ignore 2>/dev/null")
+            if (opsRes.exitCode == 0 && opsRes.stdout.isNotBlank()) {
+                opsRes.stdout.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .forEach { restrictedPkgs.add(it) }
+            }
+        }
 
         receivers.mapNotNull { resolveInfo ->
             val actInfo = resolveInfo.activityInfo ?: return@mapNotNull null
             val appInfo = actInfo.applicationInfo ?: return@mapNotNull null
             val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             if (!includeSystem && isSys) return@mapNotNull null
-
-            val pkgEnabled = try {
-                pm.getApplicationInfo(actInfo.packageName, PackageManager.MATCH_DISABLED_COMPONENTS).enabled
-            } catch (_: Exception) {
-                appInfo.enabled
-            }
 
             val compName = ComponentName(actInfo.packageName, actInfo.name)
             val state = pm.getComponentEnabledSetting(compName)
@@ -255,7 +259,8 @@ class AdvancedFeaturesRepository(private val context: Context) {
                 PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER -> false
                 else -> actInfo.enabled
             }
-            val enabled = pkgEnabled && compEnabled
+            val appOpsAllowed = !restrictedPkgs.contains(actInfo.packageName)
+            val enabled = if (isRoot) compEnabled else (compEnabled && appOpsAllowed)
 
             StartupAppEntry(
                 appName = appInfo.loadLabel(pm).toString(),
@@ -278,14 +283,22 @@ class AdvancedFeaturesRepository(private val context: Context) {
             val action = if (enable) "enable" else "disable"
             "pm $action $packageName/$receiverClassName"
         } else {
-            if (enable) "pm enable $packageName" else "pm disable-user --user 0 $packageName"
+            if (enable) {
+                "cmd appops set --user 0 $packageName RUN_IN_BACKGROUND allow && cmd appops set --user 0 $packageName RUN_ANY_IN_BACKGROUND allow"
+            } else {
+                "cmd appops set --user 0 $packageName RUN_IN_BACKGROUND ignore && cmd appops set --user 0 $packageName RUN_ANY_IN_BACKGROUND ignore && am force-stop $packageName"
+            }
         }
         val res = PrivilegeManager.executeElevatedCommand(cmd)
         if (res.exitCode == 0) {
-            val scopeLabel = if (isRoot) "Komponen startup" else "Paket startup (Mode Shizuku)"
-            Result.success("$scopeLabel ${if (enable) "diaktifkan" else "dinonaktifkan"}: $packageName")
+            val label = if (isRoot) {
+                "Komponen startup ${if (enable) "diaktifkan" else "dinonaktifkan"}"
+            } else {
+                if (enable) "Izin latar belakang & startup diizinkan (AppOps)" else "Latar belakang & startup dibatasi (AppOps, ikon tetap ada)"
+            }
+            Result.success("$label: $packageName")
         } else {
-            Result.failure(IllegalStateException(res.stderr.ifBlank { res.stdout.ifBlank { "Gagal mengubah status startup (membutuhkan Root untuk level komponen)" } }))
+            Result.failure(IllegalStateException(res.stderr.ifBlank { res.stdout.ifBlank { "Gagal mengubah aturan startup" } }))
         }
     }
 
