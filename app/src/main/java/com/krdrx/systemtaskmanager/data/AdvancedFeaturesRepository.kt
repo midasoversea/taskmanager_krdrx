@@ -230,7 +230,9 @@ class AdvancedFeaturesRepository(private val context: Context) {
     suspend fun fetchStartupApps(includeSystem: Boolean): List<StartupAppEntry> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_BOOT_COMPLETED)
-        val flags = PackageManager.GET_RECEIVERS or PackageManager.MATCH_DISABLED_COMPONENTS
+        val flags = PackageManager.GET_RECEIVERS or
+            PackageManager.MATCH_DISABLED_COMPONENTS or
+            PackageManager.MATCH_DISABLED_UNTIL_USED_COMPONENTS
         val receivers = pm.queryBroadcastReceivers(intent, flags)
 
         receivers.mapNotNull { resolveInfo ->
@@ -239,14 +241,21 @@ class AdvancedFeaturesRepository(private val context: Context) {
             val isSys = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             if (!includeSystem && isSys) return@mapNotNull null
 
+            val pkgEnabled = try {
+                pm.getApplicationInfo(actInfo.packageName, PackageManager.MATCH_DISABLED_COMPONENTS).enabled
+            } catch (_: Exception) {
+                appInfo.enabled
+            }
+
             val compName = ComponentName(actInfo.packageName, actInfo.name)
             val state = pm.getComponentEnabledSetting(compName)
-            val enabled = when (state) {
+            val compEnabled = when (state) {
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
                 PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
                 PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER -> false
                 else -> actInfo.enabled
             }
+            val enabled = pkgEnabled && compEnabled
 
             StartupAppEntry(
                 appName = appInfo.loadLabel(pm).toString(),
