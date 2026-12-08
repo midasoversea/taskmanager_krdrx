@@ -453,7 +453,7 @@ class AdvancedFeaturesRepository(private val context: Context) {
                 name = proc.processName,
                 packageName = proc.packageName ?: proc.processName,
                 cpuPercent = proc.cpuPercent,
-                rssKb = proc.memoryRssKb,
+                rssKb = proc.memoryBytes.toLong() * 1024L,
                 diskReadBytes = readB,
                 diskWriteBytes = writeB,
                 openSocketsCount = fdSockets
