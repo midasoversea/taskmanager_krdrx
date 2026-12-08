@@ -264,7 +264,7 @@ class AdvancedFeaturesRepository(private val context: Context) {
         receiverClassName: String,
         enable: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
-        val action = if (enable) "enable" else "disable"
+        val action = if (enable) "enable" else "disable-user --user 0"
         val res = PrivilegeManager.executeElevatedCommand("pm $action $packageName/$receiverClassName")
         if (res.exitCode == 0) {
             Result.success("Komponen startup ${if (enable) "diaktifkan" else "dinonaktifkan"}: $packageName")
