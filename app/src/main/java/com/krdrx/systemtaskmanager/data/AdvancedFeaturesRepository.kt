@@ -264,12 +264,19 @@ class AdvancedFeaturesRepository(private val context: Context) {
         receiverClassName: String,
         enable: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
-        val action = if (enable) "enable" else "disable-user --user 0"
-        val res = PrivilegeManager.executeElevatedCommand("pm $action $packageName/$receiverClassName")
-        if (res.exitCode == 0) {
-            Result.success("Komponen startup ${if (enable) "diaktifkan" else "dinonaktifkan"}: $packageName")
+        val isRoot = PrivilegeManager.checkRootAvailable()
+        val cmd = if (isRoot) {
+            val action = if (enable) "enable" else "disable"
+            "pm $action $packageName/$receiverClassName"
         } else {
-            Result.failure(IllegalStateException(res.stderr.ifBlank { res.stdout.ifBlank { "Gagal mengubah status komponen startup" } }))
+            if (enable) "pm enable $packageName" else "pm disable-user --user 0 $packageName"
+        }
+        val res = PrivilegeManager.executeElevatedCommand(cmd)
+        if (res.exitCode == 0) {
+            val scopeLabel = if (isRoot) "Komponen startup" else "Paket startup (Mode Shizuku)"
+            Result.success("$scopeLabel ${if (enable) "diaktifkan" else "dinonaktifkan"}: $packageName")
+        } else {
+            Result.failure(IllegalStateException(res.stderr.ifBlank { res.stdout.ifBlank { "Gagal mengubah status startup (membutuhkan Root untuk level komponen)" } }))
         }
     }
 
