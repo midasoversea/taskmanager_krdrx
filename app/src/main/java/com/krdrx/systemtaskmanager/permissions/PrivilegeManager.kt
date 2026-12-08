@@ -5,6 +5,7 @@ import com.krdrx.systemtaskmanager.core.PrivilegeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuRemoteProcess
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
@@ -100,52 +101,26 @@ object PrivilegeManager {
 
     suspend fun executeElevatedCommand(command: String): ShellCommandResult = withContext(Dispatchers.IO) {
         if (checkRootAvailable()) {
-            return@withContext runProcess(listOf("su", "-c", command))
+            return@withContext runStandardProcess(listOf("su", "-c", command))
         }
         if (isShizukuRunning() && isShizukuPermissionGranted()) {
             return@withContext runShizukuProcess(listOf("sh", "-c", command))
         }
-        runProcess(listOf("sh", "-c", command))
+        runStandardProcess(listOf("sh", "-c", command))
     }
 
-    private fun runProcess(cmd: List<String>): ShellCommandResult {
+    private fun runStandardProcess(cmd: List<String>): ShellCommandResult {
         return try {
             val process = ProcessBuilder(cmd).start()
-            val outBuilder = StringBuilder()
-            val errBuilder = StringBuilder()
-
-            val outThread = Thread {
-                BufferedReader(InputStreamReader(process.inputStream)).useLines { lines ->
-                    lines.forEach { outBuilder.append(it).append('\n') }
-                }
-            }
-            val errThread = Thread {
-                BufferedReader(InputStreamReader(process.errorStream)).useLines { lines ->
-                    lines.forEach { errBuilder.append(it).append('\n') }
-                }
-            }
-            outThread.start()
-            errThread.start()
-
-            val finished = process.waitFor(6000, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return ShellCommandResult(-1, outBuilder.toString(), "Command timeout")
-            }
-            outThread.join(1000)
-            errThread.join(1000)
-
-            ShellCommandResult(
-                exitCode = process.exitValue(),
-                stdout = outBuilder.toString(),
-                stderr = errBuilder.toString()
-            )
+            val outText = BufferedReader(InputStreamReader(process.inputStream)).readText()
+            val errText = BufferedReader(InputStreamReader(process.errorStream)).readText()
+            val code = process.waitFor()
+            ShellCommandResult(exitCode = code, stdout = outText, stderr = errText)
         } catch (e: Throwable) {
             ShellCommandResult(-1, "", e.message ?: "Execution failed")
         }
     }
 
-    @Suppress("DEPRECATION")
     private fun runShizukuProcess(cmd: List<String>): ShellCommandResult {
         return try {
             val method = Shizuku::class.java.getDeclaredMethod(
@@ -155,37 +130,11 @@ object PrivilegeManager {
                 String::class.java
             )
             method.isAccessible = true
-            val process = method.invoke(null, cmd.toTypedArray(), null, null) as Process
-
-            val outBuilder = StringBuilder()
-            val errBuilder = StringBuilder()
-
-            val outThread = Thread {
-                BufferedReader(InputStreamReader(process.inputStream)).useLines { lines ->
-                    lines.forEach { outBuilder.append(it).append('\n') }
-                }
-            }
-            val errThread = Thread {
-                BufferedReader(InputStreamReader(process.errorStream)).useLines { lines ->
-                    lines.forEach { errBuilder.append(it).append('\n') }
-                }
-            }
-            outThread.start()
-            errThread.start()
-
-            val finished = process.waitFor(6000, TimeUnit.MILLISECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return ShellCommandResult(-1, outBuilder.toString(), "Shizuku command timeout")
-            }
-            outThread.join(1000)
-            errThread.join(1000)
-
-            ShellCommandResult(
-                exitCode = process.exitValue(),
-                stdout = outBuilder.toString(),
-                stderr = errBuilder.toString()
-            )
+            val process = method.invoke(null, cmd.toTypedArray(), null, null) as ShizukuRemoteProcess
+            val outText = BufferedReader(InputStreamReader(process.inputStream)).readText()
+            val errText = BufferedReader(InputStreamReader(process.errorStream)).readText()
+            val code = process.waitFor()
+            ShellCommandResult(exitCode = code, stdout = outText, stderr = errText)
         } catch (e: Throwable) {
             ShellCommandResult(-1, "", e.cause?.message ?: e.message ?: "Shizuku execution error")
         }
